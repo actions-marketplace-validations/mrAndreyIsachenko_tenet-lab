@@ -188,3 +188,219 @@ def test_module_wrapper() -> None:
     for expert in range(E):
         if float(scales[expert]) == 0.0:
             assert torch.equal(weights[expert], before[expert])
+
+
+@pytest.mark.parametrize(
+    ("packed_shape", "need_transpose"),
+    [((8, 48, 64), True), ((8, 64, 48), False)],
+)
+def test_fused_dispatch_local_kernel_masks_unselected_experts(
+    packed_shape: tuple[int, int, int], need_transpose: bool
+) -> None:
+    """The Hub/local fast path must leave zero-scale experts bit-exact."""
+    from sml.kernels import fused_moe_quant_snap_lancet_inplace
+
+    torch.manual_seed(1234)
+    packed = torch.randn(*packed_shape, dtype=torch.float32)
+    before = packed.clone()
+    dirs = [torch.randn(64), torch.randn(64)]
+    scales = torch.zeros(packed_shape[0], dtype=torch.float32)
+    active = (1, 3, 6)
+    for expert in active:
+        scales[expert] = 0.5 + 0.1 * expert
+
+    crest = fused_moe_quant_snap_lancet_inplace(
+        packed,
+        dirs,
+        scales,
+        need_transpose=need_transpose,
+        snap_nvfp4=True,
+        prefer_hub=False,
+    )
+
+    assert crest.shape == (packed_shape[0], 48)
+    for expert in range(packed_shape[0]):
+        drift = (packed[expert] - before[expert]).abs().max().item()
+        if expert in active:
+            assert drift > 0.0, f"active expert {expert} was not updated"
+        else:
+            assert drift == 0.0, f"unselected expert {expert} drifted by {drift}"
+            assert torch.equal(packed[expert], before[expert])
+
+
+def test_apply_moe_lancet_surgery_fused_kernel_end_to_end() -> None:
+    """``use_fused_kernel=True`` edits exactly the selective experts in place."""
+    import torch.nn as nn
+
+    from sml.surgery.subspace import apply_moe_lancet_surgery
+
+    class _Experts(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.down_proj = nn.Parameter(torch.randn(6, 48, 32))
+
+    class _MLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(32, 6, bias=False)
+            self.experts = _Experts()
+
+    class _Attn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.o_proj = nn.Linear(32, 32, bias=False)
+
+    class _Layer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = _Attn()
+            self.mlp = _MLP()
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_Layer()])
+
+    torch.manual_seed(4321)
+    model = _Model()
+    layer = model.model.layers[0]
+    packed = layer.mlp.experts.down_proj
+    before = packed.detach().clone()
+    expert_profiles = {
+        0: {"selective_weights": torch.tensor([0.0, 0.9, 0.1, 0.8, 0.0, 0.0], dtype=torch.float32)}
+    }
+
+    summary = apply_moe_lancet_surgery(
+        model,
+        {0: [torch.randn(32), torch.randn(32)]},
+        expert_profiles,
+        min_selectivity_threshold=0.25,
+        quant_snap=True,
+        use_fused_kernel=True,
+        prefer_hub_kernel=False,
+    )
+
+    assert summary["fused_kernel_calls"] == 1
+    assert summary["edited_routed_experts"] == 2
+    assert summary["skipped_routed_experts"] == 4
+    assert summary["router_weight_drift"] == 0.0
+
+    edited = (1, 3)
+    untouched = (0, 2, 4, 5)
+    for expert in untouched:
+        drift = (packed[expert] - before[expert]).abs().max().item()
+        assert drift == 0.0, f"skipped expert {expert} drifted by {drift}"
+        assert torch.equal(packed[expert], before[expert])
+    for expert in edited:
+        assert not torch.equal(packed[expert], before[expert])
+        assert (packed[expert] - before[expert]).abs().max().item() > 0.0
+
+
+def test_kernels_extra_declared_in_pyproject() -> None:
+    """The optional ``kernels`` extra must pin the Kernel Hub client floor."""
+    tomllib = pytest.importorskip("tomllib")
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = pyproject["project"]["optional-dependencies"]
+    assert "kernels" in extras
+    assert any(req.startswith("kernels>=0.14.0") for req in extras["kernels"])
+
+
+def test_tenet_cli_fused_kernel_flag_defaults_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``tenet`` enables the fused kernel by default and accepts ``--no-fused-kernel``."""
+    from sml.tenet_cli import build_parser
+
+    monkeypatch.setattr(sys, "argv", ["tenet"])
+    parser = build_parser()
+
+    assert parser.parse_args(["Qwen/Qwen3.6-35B-A3B"]).fused_kernel is True
+    assert parser.parse_args(["Qwen/Qwen3.6-35B-A3B", "--no-fused-kernel"]).fused_kernel is False
+
+
+def test_run_tenet_surgery_defaults_to_fused_kernel() -> None:
+    """``run_tenet_surgery`` keeps the fused kernel enabled unless explicitly disabled."""
+    import inspect
+
+    from sml.surgery.runner import run_tenet_surgery
+
+    param = inspect.signature(run_tenet_surgery).parameters["use_fused_kernel"]
+    assert param.default is True
+
+
+def test_build_tenet_surgery_report_records_fused_kernel_calls() -> None:
+    """The sealed report must surface how many tensors took the fused kernel path."""
+    from sml.hub.report_schema import build_tenet_surgery_report
+
+    report = build_tenet_surgery_report(
+        base_id="Qwen/Qwen3.6-35B-A3B",
+        base_revision=None,
+        variant_id="test-variant",
+        method_version="0.3.11",
+        preset="default",
+        scale=0.25,
+        column_gating=False,
+        selected_layers=[0],
+        arch_kind="qwen3_moe",
+        probes_sha256="0" * 64,
+        tokenizer_sha256=None,
+        export_mode="full",
+        lora_format=None,
+        hardware={"device_name": "cpu", "effective_4bit": False, "loaded_bytes": 1024},
+        artifact_bytes=4096,
+        stage_durations_sec={"resolve": 0.1, "calibrate": 0.2, "export": 0.3, "total": 0.6},
+        apply_metrics={"router_weight_drift": 0.0, "fused_kernel_calls": 3},
+    )
+
+    assert report["runtime"]["fused_kernel_calls"] == 3
+
+
+def test_apply_moe_lancet_recipe_streaming_fused_kernel(tmp_path: Path) -> None:
+    """Streaming surgery records fused-kernel dispatch and leaves skipped experts bit-exact."""
+    from safetensors.torch import load_file, save_file
+
+    from sml.surgery.runner import apply_moe_lancet_recipe_streaming
+
+    src_dir = tmp_path / "src"
+    dst_dir = tmp_path / "dst"
+    src_dir.mkdir()
+
+    torch.manual_seed(2024)
+    shard = {
+        "model.layers.0.mlp.gate.weight": torch.randn(6, 32, dtype=torch.float32),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(32, 32, dtype=torch.float32),
+        "model.layers.0.mlp.experts.down_proj": torch.randn(6, 48, 32, dtype=torch.float32),
+    }
+    save_file({k: v.contiguous() for k, v in shard.items()}, src_dir / "model.safetensors")
+    before = shard["model.layers.0.mlp.experts.down_proj"].clone()
+
+    expert_profiles = {
+        0: {"selective_weights": torch.tensor([0.0, 0.9, 0.1, 0.8, 0.0, 0.0], dtype=torch.float32)}
+    }
+
+    res = apply_moe_lancet_recipe_streaming(
+        src_dir,
+        dst_dir,
+        {0: [torch.randn(32), torch.randn(32)]},
+        expert_profiles,
+        scale=1.0,
+        min_selectivity_threshold=0.25,
+        quant_snap=True,
+        use_fused_kernel=True,
+        prefer_hub_kernel=False,
+    )
+
+    assert res["fused_kernel_calls"] == 1
+    assert res["router_weight_drift"] == 0.0
+
+    key = "model.layers.0.mlp.experts.down_proj"
+    out_shard = None
+    for candidate in sorted(dst_dir.glob("*.safetensors")):
+        tensors = load_file(candidate)
+        if key in tensors:
+            out_shard = tensors
+            break
+    assert out_shard is not None, "streaming surgery wrote no output shard with MoE weights"
+    packed = out_shard[key]
+    for expert in (0, 2, 4, 5):
+        assert torch.equal(packed[expert], before[expert])
