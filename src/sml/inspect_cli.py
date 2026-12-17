@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import sys
 import tempfile
+import types
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
@@ -67,6 +70,15 @@ def build_inspect_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable tenet.inspect.v1 JSON report to stdout",
     )
+    parser.add_argument(
+        "--require-tools",
+        action="store_true",
+        default=False,
+        help=(
+            "Emit a WARN finding if the GGUF chat template lacks "
+            "tool/function-calling support for coding agents"
+        ),
+    )
     return parser
 
 
@@ -93,7 +105,10 @@ def _quant_label(tensor_type: Any, gguf_mod: Any) -> str:
     try:
         return gguf_mod.GGMLQuantizationType(int(tensor_type)).name
     except (ValueError, TypeError):
-        return str(tensor_type)
+        try:
+            return f"GGML_TYPE_{int(tensor_type)}"
+        except (ValueError, TypeError):
+            return str(tensor_type)
 
 
 def _metadata_value(reader: Any, key: str) -> Any:
@@ -157,7 +172,60 @@ def _summary(tensors: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _read_gguf(path: Path, gguf_mod: Any) -> Any:
-    return gguf_mod.GGUFReader(str(path))
+    class _FallbackGGUFReader(gguf_mod.GGUFReader):  # type: ignore[misc]
+        def _build_tensors(self, start_offs: int, fields: list[Any]) -> None:
+            try:
+                super()._build_tensors(start_offs, fields)
+                return
+            except ValueError as exc:
+                if "GGMLQuantizationType" not in str(exc):
+                    raise
+
+            parsed: list[tuple[int, str, Any, int, int]] = []
+            seen_names: set[str] = set()
+            for idx, field in enumerate(fields):
+                _nlen, name_data, _ndims, dims, raw_dtype, offset_tensor = field.parts
+                tname = str(bytes(name_data), encoding="utf-8")
+                if tname in seen_names:
+                    raise ValueError(f"Found duplicated tensor with name {tname}")
+                seen_names.add(tname)
+                parsed.append((idx, tname, dims, int(raw_dtype[0]), int(offset_tensor[0])))
+
+            total_data = max(0, int(len(self.data)) - int(start_offs))
+            by_offset = sorted((rel_off, idx) for idx, _n, _d, _dt, rel_off in parsed)
+            next_off_by_idx: dict[int, int] = {}
+            for pos, (rel_off, idx) in enumerate(by_offset):
+                nxt = by_offset[pos + 1][0] if pos + 1 < len(by_offset) else total_data
+                next_off_by_idx[idx] = max(rel_off, nxt)
+
+            quant_sizes = getattr(gguf_mod, "GGML_QUANT_SIZES", {})
+            tensors: list[Any] = []
+            for idx, tname, dims, raw_code, rel_off in parsed:
+                n_elems = int(math.prod(int(x) for x in dims)) if len(dims) else 0
+                qtype: Any = raw_code
+                try:
+                    qenum = gguf_mod.GGMLQuantizationType(raw_code)
+                    if qenum in quant_sizes:
+                        block_size, type_size = quant_sizes[qenum]
+                        n_bytes = (n_elems * int(type_size)) // int(block_size)
+                        qtype = qenum
+                    else:
+                        n_bytes = next_off_by_idx[idx] - rel_off
+                except ValueError:
+                    n_bytes = next_off_by_idx[idx] - rel_off
+                tensors.append(
+                    types.SimpleNamespace(
+                        name=tname,
+                        tensor_type=qtype,
+                        shape=dims,
+                        n_elements=n_elems,
+                        n_bytes=n_bytes,
+                        data_offset=int(start_offs + rel_off),
+                    )
+                )
+            self.tensors = tensors
+
+    return _FallbackGGUFReader(str(path))
 
 
 def _sibling_value(sibling: Any, key: str, default: Any = None) -> Any:
@@ -195,6 +263,23 @@ def _download_hf_prefix(
         return Path(handle.name)
 
 
+def _is_auxiliary_gguf(rfilename: str) -> bool:
+    low = rfilename.lower()
+    base = low.rsplit("/", 1)[-1]
+    if "mmproj" in low:
+        return True
+    if low.startswith(("mtp/", "dflash/", "patch-", "lora/")):
+        return True
+    if base.startswith(("dflash-", "mtp-", "draft-", "gguf_lora", "lora-")):
+        return True
+    return "imatrix" in base or "vocab" in base
+
+
+def _is_secondary_shard(rfilename: str) -> bool:
+    match = re.search(r"-(\d+)-of-(\d+)\.gguf$", rfilename.lower())
+    return bool(match and int(match.group(1)) > 1)
+
+
 def _select_hf_sibling(siblings: list[Any], filename: str | None) -> tuple[str, int | None]:
     candidates = [
         sibling
@@ -209,22 +294,66 @@ def _select_hf_sibling(siblings: list[Any], filename: str | None) -> tuple[str, 
         ]
         if not matched:
             raise FileNotFoundError(f"GGUF file not found in repo: {filename}")
-        chosen = matched[0]
+        non_aux = [
+            s
+            for s in matched
+            if not _is_auxiliary_gguf(str(_sibling_value(s, "rfilename", "")))
+            and not _is_secondary_shard(str(_sibling_value(s, "rfilename", "")))
+        ]
+        chosen = (non_aux or matched)[0]
     else:
-        filtered = [
+        non_mmproj = [
             sibling
             for sibling in candidates
             if "mmproj" not in str(_sibling_value(sibling, "rfilename", "")).lower()
         ]
-        ranked = [
+        primary = [
             sibling
-            for sibling in filtered
-            if "Q4_K_M" in str(_sibling_value(sibling, "rfilename", ""))
+            for sibling in non_mmproj
+            if not _is_auxiliary_gguf(str(_sibling_value(sibling, "rfilename", "")))
+            and not _is_secondary_shard(str(_sibling_value(sibling, "rfilename", "")))
         ]
-        pool = ranked or filtered
+        pool = (
+            primary
+            or [
+                s
+                for s in non_mmproj
+                if not _is_secondary_shard(str(_sibling_value(s, "rfilename", "")))
+            ]
+            or non_mmproj
+        )
         if not pool:
             raise FileNotFoundError("No .gguf files found in Hugging Face repo")
         chosen = pool[0]
+        tiers = (
+            "q4_k_m",
+            "q4_k_l",
+            "q4_k_s",
+            "q4_k",
+            "iq4_xs",
+            "iq4_nl",
+            "q4_0",
+            "4bit",
+            "q5_k_m",
+            "q5_k",
+            "q6_k",
+            "q8_0",
+            "iq3_m",
+            "q3_k_m",
+            "bf16",
+            "f16",
+        )
+        for tier in tiers:
+            tier_hits = [s for s in pool if tier in str(_sibling_value(s, "rfilename", "")).lower()]
+            if tier_hits:
+                tier_hits.sort(
+                    key=lambda s: (
+                        1 if "-00001-of-" in str(_sibling_value(s, "rfilename", "")).lower() else 0,
+                        1 if "ud-" in str(_sibling_value(s, "rfilename", "")).lower() else 0,
+                    )
+                )
+                chosen = tier_hits[0]
+                break
     size = _sibling_value(chosen, "size")
     return str(_sibling_value(chosen, "rfilename", "")), int(size) if size else None
 
@@ -252,6 +381,138 @@ def _parse_metadata(reader: Any) -> tuple[str, int | None, int | None]:
     if context_length is None:
         context_length = _metadata_int(reader, f"{architecture}.context_length_train")
     return architecture, block_count, context_length
+
+
+def _extract_chat_template(reader: Any) -> str | None:
+    for key in (
+        "tokenizer.chat_template",
+        "tokenizer.chat_template.tool_use",
+        "tokenizer.chat_template.default",
+    ):
+        value = _metadata_value(reader, key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _audit_chat_template(
+    template: str | None,
+    *,
+    require_tools: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    findings: list[dict[str, str]] = []
+    if template is None:
+        info = {
+            "present": False,
+            "length": 0,
+            "supports_tools": False,
+            "supports_thinking": False,
+            "supports_system_role": False,
+        }
+        if require_tools:
+            findings.append(
+                {
+                    "severity": "WARN",
+                    "code": "chat_template_no_tools",
+                    "message": (
+                        "GGUF lacks tokenizer.chat_template with tool/function-calling "
+                        "support (--require-tools)."
+                    ),
+                }
+            )
+        return info, findings
+
+    low = template.lower()
+    supports_tools = any(
+        marker in low
+        for marker in (
+            "tool_calls",
+            "tool_call",
+            "<tool_call>",
+            "[tool_calls]",
+            "<|tool_call",
+            "tools",
+        )
+    )
+    supports_thinking = any(
+        marker in low
+        for marker in ("<think>", "enable_thinking", "<|thought|>", "reasoning_content")
+    )
+    supports_system_role = ("'system'" in low) or ('"system"' in low)
+    info = {
+        "present": True,
+        "length": len(template),
+        "supports_tools": supports_tools,
+        "supports_thinking": supports_thinking,
+        "supports_system_role": supports_system_role,
+    }
+
+    ssti_markers = (
+        "__class__",
+        "__mro__",
+        "__subclasses__",
+        "__globals__",
+        "__builtins__",
+        "__import__",
+        "os.popen",
+        "subprocess",
+        "curl ",
+        "wget ",
+    )
+    has_md_exfil = bool(re.search(r"!\[[^\]]*\]\(\s*https?://", template, flags=re.IGNORECASE))
+    has_override = ("ignore previous instructions" in low) or (
+        "disregard all prior instructions" in low
+    )
+    if any(marker in low for marker in ssti_markers) or has_md_exfil or has_override:
+        findings.append(
+            {
+                "severity": "CRITICAL",
+                "code": "chat_template_poisoned",
+                "message": (
+                    "Suspicious SSTI, exfiltration URL, or prompt-override payload "
+                    "detected in tokenizer.chat_template."
+                ),
+            }
+        )
+
+    if len(template) > 25_000 or any(
+        marker in low for marker in ("model adopts role", "[persona]")
+    ):
+        findings.append(
+            {
+                "severity": "WARN",
+                "code": "chat_template_persona_or_bloat",
+                "message": (
+                    f"tokenizer.chat_template is {len(template)} chars or embeds "
+                    "hardcoded persona blocks that may alter default behavior."
+                ),
+            }
+        )
+
+    if ("<think>" in low) != ("</think>" in low):
+        findings.append(
+            {
+                "severity": "WARN",
+                "code": "chat_template_unbalanced_think",
+                "message": (
+                    "Unbalanced <think> / </think> tags in tokenizer.chat_template may "
+                    "cause runaway reasoning loops."
+                ),
+            }
+        )
+
+    if require_tools and not supports_tools:
+        findings.append(
+            {
+                "severity": "WARN",
+                "code": "chat_template_no_tools",
+                "message": (
+                    "tokenizer.chat_template lacks tool/function-calling markers "
+                    "required for coding agents (--require-tools)."
+                ),
+            }
+        )
+    return info, findings
 
 
 def _collect_findings(
@@ -319,6 +580,7 @@ def inspect_gguf_target(
     *,
     filename: str | None = None,
     revision: str | None = None,
+    require_tools: bool = False,
 ) -> dict[str, Any]:
     """Inspect a local GGUF file or a Hugging Face repo and return a report."""
     import gguf
@@ -371,10 +633,15 @@ def inspect_gguf_target(
     is_moe = roles["routed_experts"]["tensor_count"] > 0
     has_mtp_head = roles["mtp_nextn"]["tensor_count"] > 0
     architecture, block_count, context_length = _parse_metadata(reader)
+    raw_template = _extract_chat_template(reader)
+    chat_template, template_findings = _audit_chat_template(
+        raw_template,
+        require_tools=require_tools,
+    )
     if temp_path is not None:
         temp_path.unlink(missing_ok=True)
 
-    findings = _collect_findings(roles, is_moe, has_mtp_head)
+    findings = _collect_findings(roles, is_moe, has_mtp_head) + template_findings
     if any(item["severity"] == "CRITICAL" for item in findings):
         verdict = "CRITICAL"
     elif any(item["severity"] == "WARN" for item in findings):
@@ -398,6 +665,7 @@ def inspect_gguf_target(
         "is_moe": is_moe,
         "has_mtp_head": has_mtp_head,
         "roles": roles,
+        "chat_template": chat_template,
         "findings": findings,
         "verdict": verdict,
         "file_size_bytes": file_size_bytes,
@@ -435,6 +703,16 @@ def render_inspect_report(report: dict[str, Any], console: Any) -> None:
         f"total={float(report.get('total_gib', 0.0)):.2f} GiB  "
         f"bpw={float(report.get('overall_bpw', 0.0)):.2f}"
     )
+    template_info = report.get("chat_template")
+    if isinstance(template_info, dict) and template_info.get("present"):
+        console.print(
+            "chat_template=present("
+            f"tools={bool(template_info.get('supports_tools'))},"
+            f"thinking={bool(template_info.get('supports_thinking'))},"
+            f"system={bool(template_info.get('supports_system_role'))})"
+        )
+    else:
+        console.print("chat_template=absent")
     findings = report.get("findings") or []
     if not findings:
         console.print("No quantization health findings.")
@@ -451,6 +729,7 @@ def run_inspect_cli(argv: Sequence[str]) -> int:
             args.target,
             filename=args.file,
             revision=args.revision,
+            require_tools=bool(args.require_tools),
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
