@@ -8,10 +8,12 @@ command stays usable on machines that only need to inspect downloaded weights.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import struct
 import sys
 import tempfile
 import types
@@ -78,6 +80,35 @@ def build_inspect_parser() -> argparse.ArgumentParser:
             "Emit a WARN finding if the GGUF chat template lacks "
             "tool/function-calling support for coding agents"
         ),
+    )
+    parser.add_argument(
+        "--fix-template",
+        action="store_true",
+        help="Repair known tokenizer.chat_template bugs in a local .gguf file",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output .gguf path for --fix-template (use --in-place to overwrite)",
+    )
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Rewrite the input .gguf in place when used with --fix-template",
+    )
+    parser.add_argument(
+        "--fix-ollama",
+        action="store_true",
+        help=(
+            "Repair corrupted hf.co Ollama TEMPLATE and poisoned PARAMS stop "
+            "layers without copying weights"
+        ),
+    )
+    parser.add_argument(
+        "--ollama-dir",
+        default=None,
+        help=("Override Ollama models directory (defaults to $OLLAMA_MODELS or ~/.ollama/models)"),
     )
     return parser
 
@@ -216,6 +247,7 @@ def _read_gguf(path: Path, gguf_mod: Any) -> Any:
                 tensors.append(
                     types.SimpleNamespace(
                         name=tname,
+                        field=fields[idx],
                         tensor_type=qtype,
                         shape=dims,
                         n_elements=n_elems,
@@ -395,6 +427,216 @@ def _extract_chat_template(reader: Any) -> str | None:
     return None
 
 
+BUG_BOOL = (
+    "args_value | tojson | safe if args_value is mapping or "
+    "(args_value is sequence and args_value is not string) else args_value | string"
+)
+FIX_BOOL = "args_value | string if args_value is string else args_value | tojson | safe"
+BUG_B_SYS_GUARD = (
+    'loop.index0 >= num_sys and message.role != "system" and message.role != "developer"'
+)
+FIX_B_SYS_GUARD = "loop.index0 >= num_sys"
+BUG_B_USER_MARKER = '{%- if message.role == "user" %}'
+BUG_B_USER_RE = re.compile(
+    r"(\{%-\s*if\s+message\.role\s*==\s*\"user\"\s*%\}\s*\n)"
+    r"(\s*)\{\{-\s*'<\|im_start\|>'\s*\+\s*message\.role\s*\+\s*'\\n'\s*\+\s*content"
+    r"\s*\+\s*'<\|im_end\|>'(?:\s*\+\s*'\\n')?\s*\}\}"
+)
+BUG_C_MARKER = "<|channel>thought"
+BUG_C1 = (
+    "(loop.index0 > ns_turn.last_user_idx) or (preserve_thinking and message.get('tool_calls'))"
+)
+FIX_C1 = "(preserve_thinking | default(false))"
+BUG_C2 = "thinking_text and loop.index0 > ns_turn.last_user_idx and message.get('tool_calls')"
+FIX_C2 = "thinking_text and (preserve_thinking | default(false)) and message.get('tool_calls')"
+
+REPAIR_MESSAGES = {
+    "chat_template_python_bool_null_args": (
+        "chat_template serializes boolean/null tool arguments as Python True/None "
+        "instead of JSON true/null (fix via --fix-template)."
+    ),
+    "chat_template_drops_midturn_system": (
+        "chat_template silently drops mid-conversation system/developer messages "
+        "after header turns (fix via --fix-template)."
+    ),
+    "chat_template_multiturn_thought_echo": (
+        "chat_template re-injects prior assistant <|channel>thought blocks across "
+        "multi-step tool calls, risking repetition loops (fix via --fix-template)."
+    ),
+}
+
+
+def repair_chat_template(template: str) -> tuple[str, list[str]]:
+    """Return ``(patched_template, applied_fix_codes)`` for known template bugs."""
+    patched = template
+    applied: list[str] = []
+
+    if BUG_BOOL in patched:
+        patched = patched.replace(BUG_BOOL, FIX_BOOL)
+        applied.append("chat_template_python_bool_null_args")
+
+    if BUG_B_SYS_GUARD in patched and BUG_B_USER_MARKER in patched:
+        patched = patched.replace(BUG_B_SYS_GUARD, FIX_B_SYS_GUARD)
+        replacement = (
+            '{%- if message.role == "user" or message.role == "system" '
+            'or message.role == "developer" %}\n'
+            "\\2{{- '<|im_start|>' + ('system' if message.role == 'developer' "
+            "else message.role) + '\\n' + content + '<|im_end|>' + '\\n' }}"
+        )
+        patched, count = BUG_B_USER_RE.subn(replacement, patched, count=1)
+        if count == 0:
+            patched = patched.replace(BUG_B_SYS_GUARD, FIX_B_SYS_GUARD)
+        applied.append("chat_template_drops_midturn_system")
+
+    if BUG_C_MARKER in patched:
+        changed = False
+        if BUG_C1 in patched:
+            patched = patched.replace(BUG_C1, FIX_C1)
+            changed = True
+        if BUG_C2 in patched:
+            patched = patched.replace(BUG_C2, FIX_C2)
+            changed = True
+        if changed:
+            applied.append("chat_template_multiturn_thought_echo")
+
+    return patched, applied
+
+
+def _stream_copy(src: Path, dst: Path, start: int = 0) -> None:
+    chunk = 16 * 1024 * 1024
+    with open(src, "rb") as fh_in, open(dst, "wb") as fh_out:
+        if start:
+            fh_in.seek(start)
+        while True:
+            buf = fh_in.read(chunk)
+            if not buf:
+                break
+            fh_out.write(buf)
+
+
+def patch_gguf_chat_template(
+    src_path: str | Path,
+    dst_path: str | Path | None = None,
+    *,
+    in_place: bool = False,
+) -> dict[str, Any]:
+    """Repair known chat_template bugs directly in a GGUF v3 header."""
+    import gguf
+
+    src = Path(src_path)
+    if not src.is_file():
+        raise ValueError("--fix-template requires an existing local .gguf file")
+    if (dst_path is not None) == bool(in_place):
+        raise ValueError(
+            "Specify either --output/-o <fixed.gguf> or --in-place with --fix-template"
+        )
+
+    reader = _read_gguf(src, gguf)
+    matched_key = None
+    for key in (
+        "tokenizer.chat_template",
+        "tokenizer.chat_template.tool_use",
+        "tokenizer.chat_template.default",
+    ):
+        if key in reader.fields:
+            matched_key = key
+            break
+    if matched_key is None:
+        raise ValueError("GGUF file has no tokenizer.chat_template field to repair")
+
+    orig_tmpl = _extract_chat_template(reader)
+    new_tmpl, applied = repair_chat_template(orig_tmpl or "")
+    field = reader.fields[matched_key]
+    old_data_offset = int(reader.data_offset)
+    align = int(reader.alignment)
+    endian = "<" if getattr(reader, "byte_order", "<") != "S" else ">"
+    last_field = reader.tensors[-1].field if reader.tensors else list(reader.fields.values())[-1]
+    e_hdr = int(last_field.offset) + sum(int(p.nbytes) for p in last_field.parts)
+    val_len_off = (
+        int(field.offset)
+        + int(field.parts[0].nbytes)
+        + int(field.parts[1].nbytes)
+        + int(field.parts[2].nbytes)
+    )
+    orig_len = int(field.parts[3][0])
+    val_end = val_len_off + 8 + orig_len
+    del reader, field, last_field
+
+    with open(src, "rb") as fh:
+        raw_hdr = fh.read(old_data_offset)
+
+    out_path = src if in_place else Path(dst_path)  # type: ignore[arg-type]
+    if not applied:
+        if not in_place and out_path.resolve() != src.resolve():
+            _stream_copy(src, out_path)
+        return {
+            "patched": False,
+            "applied_fixes": [],
+            "output_path": str(out_path),
+            "old_data_offset": old_data_offset,
+            "new_data_offset": old_data_offset,
+            "in_place_fast_path": False,
+        }
+
+    nb = new_tmpl.encode("utf-8")
+    if in_place and orig_len - len(nb) >= 4:
+        pad_body = b"-" * (orig_len - len(nb) - 4)
+        nb = nb + b"{#" + pad_body + b"#}"
+
+    hdr2 = raw_hdr[:val_len_off] + struct.pack(f"{endian}Q", len(nb)) + nb
+    hdr2 += raw_hdr[val_end:e_hdr]
+    pad2 = (-len(hdr2)) % align
+    new_hdr_padded = hdr2 + (b"\x00" * pad2)
+    new_data_offset = len(new_hdr_padded)
+
+    if in_place and new_data_offset == old_data_offset:
+        with open(src, "r+b") as fh:
+            fh.seek(0)
+            fh.write(new_hdr_padded)
+            fh.flush()
+        return {
+            "patched": True,
+            "applied_fixes": applied,
+            "output_path": str(src),
+            "old_data_offset": old_data_offset,
+            "new_data_offset": new_data_offset,
+            "in_place_fast_path": True,
+        }
+
+    same_file = in_place or out_path.resolve() == src.resolve()
+    if same_file:
+        fd, tmp_name = tempfile.mkstemp(prefix=".tenet-fix-", suffix=".gguf", dir=src.parent)
+        os.close(fd)
+        target_path = Path(tmp_name)
+    else:
+        target_path = out_path
+
+    try:
+        with open(src, "rb") as fh_in, open(target_path, "wb") as fh_out:
+            fh_out.write(new_hdr_padded)
+            fh_in.seek(old_data_offset)
+            while True:
+                buf = fh_in.read(16 * 1024 * 1024)
+                if not buf:
+                    break
+                fh_out.write(buf)
+        if same_file:
+            os.replace(target_path, out_path)
+    except BaseException:
+        if same_file:
+            target_path.unlink(missing_ok=True)
+        raise
+
+    return {
+        "patched": True,
+        "applied_fixes": applied,
+        "output_path": str(out_path),
+        "old_data_offset": old_data_offset,
+        "new_data_offset": new_data_offset,
+        "in_place_fast_path": False,
+    }
+
+
 def _audit_chat_template(
     template: str | None,
     *,
@@ -421,6 +663,16 @@ def _audit_chat_template(
                 }
             )
         return info, findings
+
+    _patched, fixable = repair_chat_template(template)
+    for code in fixable:
+        findings.append(
+            {
+                "severity": "WARN",
+                "code": code,
+                "message": REPAIR_MESSAGES[code],
+            }
+        )
 
     low = template.lower()
     supports_tools = any(
@@ -575,12 +827,409 @@ def _collect_findings(
     return findings
 
 
+POISONED_OLLAMA_STOPS = frozenset(
+    {
+        "<think>",
+        "</think>",
+        "<|im_start|>",
+        "<|channel>thought",
+        "<channel|>",
+        "<|thought|>",
+    }
+)
+POISONED_STOP_MARKERS = ("{{", "}}", ".Prompt", ".System", ".Response")
+CORRUPTED_TEMPLATE_RE = re.compile(r"(?:^|[^{])\s*\.(?:Prompt|System|Response|Messages)\s*\}\}")
+
+
+def _ollama_manifest_candidates(repo_part: str, tag_part: str) -> list[Path]:
+    parts = [part for part in repo_part.strip("/").split("/") if part]
+    if len(parts) == 1:
+        return [Path("registry.ollama.ai/library") / parts[0] / tag_part]
+    if len(parts) == 2:
+        ns, model = parts
+        return [
+            Path("registry.ollama.ai") / ns / model / tag_part,
+            Path("hf.co") / ns / model / tag_part,
+        ]
+    host, *rest = parts
+    candidates = [Path(host, *rest, tag_part)]
+    if host == "huggingface.co":
+        candidates.append(Path("hf.co", *rest, tag_part))
+    return candidates
+
+
+def _split_ollama_tag(clean: str) -> tuple[str, str]:
+    slash = clean.rfind("/")
+    colon = clean.rfind(":")
+    if colon > slash:
+        repo_part = clean[:colon]
+        tag_part = clean[colon + 1 :] or "latest"
+    else:
+        repo_part = clean
+        tag_part = "latest"
+    return repo_part, tag_part
+
+
+def ollama_tag_to_manifest_path(tag: str, root: Path) -> Path:
+    clean = str(tag).strip().removeprefix("ollama:")
+    repo_part, tag_part = _split_ollama_tag(clean)
+    candidates = _ollama_manifest_candidates(repo_part, tag_part)
+    return root / "manifests" / candidates[0]
+
+
+def resolve_ollama_manifest(
+    target: str,
+    *,
+    ollama_dir: str | Path | None = None,
+) -> tuple[str, Path, Path] | None:
+    root = (
+        Path(ollama_dir).expanduser()
+        if ollama_dir is not None
+        else Path(os.environ.get("OLLAMA_MODELS") or "~/.ollama/models").expanduser()
+    )
+    raw = str(target).strip()
+    has_prefix = raw.startswith("ollama:")
+    clean = raw[len("ollama:") :] if has_prefix else raw
+    if not has_prefix:
+        if Path(raw).exists():
+            return None
+        if not (raw.startswith(("hf.co/", "huggingface.co/", "registry.ollama.ai/")) or ":" in raw):
+            return None
+    repo_part, tag_part = _split_ollama_tag(clean)
+    candidates = _ollama_manifest_candidates(repo_part, tag_part)
+    manifests_root = root / "manifests"
+    matched: Path | None = None
+    for candidate in candidates:
+        for attempt in (candidate, Path(str(candidate).lower())):
+            path = manifests_root / attempt
+            if path.is_file():
+                matched = path
+                break
+        if matched is not None:
+            break
+    if matched is None and manifests_root.is_dir():
+        for candidate in candidates:
+            segs = candidate.parts
+            if not segs:
+                continue
+            cur = manifests_root
+            ok = True
+            for seg in segs:
+                if not cur.is_dir():
+                    ok = False
+                    break
+                found = None
+                for child in cur.iterdir():
+                    if child.name.lower() == seg.lower():
+                        found = child
+                        break
+                if found is None:
+                    ok = False
+                    break
+                cur = found
+            if ok and cur.is_file():
+                matched = cur
+                break
+    if matched is not None:
+        return f"{repo_part}:{tag_part}", matched, root
+    if has_prefix or raw.startswith(("hf.co/", "registry.ollama.ai/")):
+        raise FileNotFoundError(f"Ollama manifest not found for {clean} under {manifests_root}")
+    return None
+
+
+def _ollama_is_poisoned_stop(value: str) -> bool:
+    stripped = value.strip()
+    if stripped in POISONED_OLLAMA_STOPS:
+        return True
+    return any(token in value for token in POISONED_STOP_MARKERS)
+
+
+def _audit_ollama_layers(
+    manifest: dict[str, Any],
+    blobs_dir: Path,
+) -> tuple[dict[str, Any], list[dict[str, str]], Path]:
+    layers = manifest.get("layers", []) or []
+    model_layer = None
+    template_layer = None
+    params_layer = None
+    for layer in layers:
+        media = str(layer.get("mediaType", ""))
+        if media == "application/vnd.ollama.image.model":
+            model_layer = layer
+        elif media == "application/vnd.ollama.image.template":
+            template_layer = layer
+        elif media == "application/vnd.ollama.image.params":
+            params_layer = layer
+    if model_layer is None:
+        raise FileNotFoundError("Ollama manifest has no image.model layer")
+    model_blob = blobs_dir / str(model_layer.get("digest", "")).replace(":", "-")
+    if not model_blob.is_file():
+        raise FileNotFoundError(f"Ollama model blob not found: {model_blob}")
+
+    findings: list[dict[str, str]] = []
+    corrupted_template = False
+    has_template_layer = template_layer is not None
+    if template_layer is not None:
+        tpl_blob = blobs_dir / str(template_layer.get("digest", "")).replace(":", "-")
+        tpl_text = tpl_blob.read_text(encoding="utf-8", errors="replace")
+        corrupted_template = (
+            tpl_text.count("{{") != tpl_text.count("}}")
+            or bool(CORRUPTED_TEMPLATE_RE.search(tpl_text))
+            or ("<think>" in tpl_text and "</think>" in tpl_text and ".Thinking" not in tpl_text)
+        )
+        if corrupted_template:
+            findings.append(
+                {
+                    "severity": "CRITICAL",
+                    "code": "ollama_corrupted_go_template",
+                    "message": (
+                        "Ollama TEMPLATE layer contains malformed Go-template syntax "
+                        "from hf.co auto-conversion (fix via --fix-ollama)."
+                    ),
+                }
+            )
+
+    raw_stops: list[str] = []
+    has_params_layer = params_layer is not None
+    if params_layer is not None:
+        params_blob = blobs_dir / str(params_layer.get("digest", "")).replace(":", "-")
+        params_obj = json.loads(params_blob.read_text(encoding="utf-8"))
+        raw_stop_value = params_obj.get("stop") if isinstance(params_obj, dict) else None
+        if isinstance(raw_stop_value, str):
+            raw_stops = [raw_stop_value]
+        elif isinstance(raw_stop_value, list):
+            raw_stops = list(raw_stop_value)
+        else:
+            raw_stops = []
+        poisoned_stops = [str(stop) for stop in raw_stops if _ollama_is_poisoned_stop(str(stop))]
+        if poisoned_stops or corrupted_template:
+            for stop in raw_stops:
+                text = str(stop)
+                if text.strip() == "<|im_end|>" and text not in poisoned_stops:
+                    poisoned_stops.append(text)
+        if poisoned_stops:
+            findings.append(
+                {
+                    "severity": "CRITICAL",
+                    "code": "ollama_poisoned_stop_params",
+                    "message": (
+                        f"Ollama PARAMS stop list contains poisoned literal tokens "
+                        f"{poisoned_stops!r} that silently truncate generation mid-turn "
+                        "(fix via --fix-ollama)."
+                    ),
+                }
+            )
+    else:
+        poisoned_stops = []
+
+    ollama_info = {
+        "tag": None,
+        "manifest_path": None,
+        "model_blob": str(model_blob),
+        "has_template_layer": has_template_layer,
+        "has_params_layer": has_params_layer,
+        "stop_params": raw_stops,
+        "poisoned_stops": poisoned_stops,
+        "corrupted_template": corrupted_template,
+    }
+    return ollama_info, findings, model_blob
+
+
+def _write_ollama_blob(blobs_dir: Path, payload: bytes) -> tuple[str, int]:
+    digest = hashlib.sha256(payload).hexdigest()
+    blob_path = blobs_dir / f"sha256-{digest}"
+    if not blob_path.exists():
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        blob_path.write_bytes(payload)
+    return f"sha256:{digest}", len(payload)
+
+
+def _hash_file_stream(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            buf = fh.read(4 * 1024 * 1024)
+            if not buf:
+                break
+            hasher.update(buf)
+    return hasher.hexdigest()
+
+
+def patch_ollama_manifest(
+    target: str,
+    dst_tag: str | None = None,
+    *,
+    in_place: bool = False,
+    fix_gguf_template: bool = False,
+    ollama_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    if bool(dst_tag) == bool(in_place):
+        raise ValueError("Specify either dst_tag or in_place for --fix-ollama")
+    resolved = resolve_ollama_manifest(target, ollama_dir=ollama_dir)
+    if resolved is None:
+        raise FileNotFoundError(f"Ollama manifest not found for {target}")
+    clean_tag, manifest_path, root = resolved
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    blobs_dir = root / "blobs"
+    ollama_info, _audit_findings, model_blob = _audit_ollama_layers(manifest, blobs_dir)
+    applied_fixes: list[str] = []
+    final_model_blob = model_blob
+
+    layers = manifest.get("layers", []) or []
+    model_layer = next(
+        layer
+        for layer in layers
+        if str(layer.get("mediaType", "")) == "application/vnd.ollama.image.model"
+    )
+    model_digest = str(model_layer.get("digest", ""))
+
+    if fix_gguf_template:
+        shared = False
+        manifests_root = root / "manifests"
+        if manifests_root.is_dir():
+            for other in manifests_root.rglob("*"):
+                if not other.is_file():
+                    continue
+                if in_place and other.resolve() == manifest_path.resolve():
+                    continue
+                try:
+                    text = other.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if model_digest in text:
+                    shared = True
+                    break
+        if in_place and not shared:
+            patch_res = patch_gguf_chat_template(model_blob, in_place=True)
+            if patch_res.get("patched"):
+                new_h = _hash_file_stream(model_blob)
+                new_blob = blobs_dir / f"sha256-{new_h}"
+                if new_blob.resolve() != model_blob.resolve():
+                    os.replace(model_blob, new_blob)
+                model_layer["digest"] = f"sha256:{new_h}"
+                model_layer["size"] = new_blob.stat().st_size
+                final_model_blob = new_blob
+                applied_fixes.extend(patch_res.get("applied_fixes") or [])
+        else:
+            fd, tmp_name = tempfile.mkstemp(prefix=".tenet-fix-", suffix=".gguf", dir=blobs_dir)
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                patch_res = patch_gguf_chat_template(model_blob, dst_path=tmp_path)
+                if patch_res.get("patched"):
+                    new_h = _hash_file_stream(tmp_path)
+                    new_blob = blobs_dir / f"sha256-{new_h}"
+                    if new_blob.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    else:
+                        os.replace(tmp_path, new_blob)
+                    model_layer["digest"] = f"sha256:{new_h}"
+                    model_layer["size"] = new_blob.stat().st_size
+                    final_model_blob = new_blob
+                    applied_fixes.extend(patch_res.get("applied_fixes") or [])
+                else:
+                    tmp_path.unlink(missing_ok=True)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+    new_layers: list[dict[str, Any]] = []
+    for layer in layers:
+        media = str(layer.get("mediaType", ""))
+        if media == "application/vnd.ollama.image.template":
+            if ollama_info["corrupted_template"]:
+                applied_fixes.append("ollama_corrupted_go_template")
+                continue
+            new_layers.append(layer)
+            continue
+        if media == "application/vnd.ollama.image.params":
+            poisoned = list(ollama_info["poisoned_stops"])
+            if poisoned:
+                poisoned_set = set(poisoned)
+                params_blob = blobs_dir / str(layer.get("digest", "")).replace(":", "-")
+                params_obj = json.loads(params_blob.read_text(encoding="utf-8"))
+                if not isinstance(params_obj, dict):
+                    params_obj = {}
+                remaining = [
+                    stop for stop in ollama_info["stop_params"] if str(stop) not in poisoned_set
+                ]
+                if remaining:
+                    params_obj["stop"] = remaining
+                else:
+                    params_obj.pop("stop", None)
+                applied_fixes.append("ollama_poisoned_stop_params")
+                if params_obj:
+                    payload = json.dumps(params_obj, sort_keys=True).encode("utf-8")
+                    digest, size = _write_ollama_blob(blobs_dir, payload)
+                    new_layer = dict(layer)
+                    new_layer["digest"] = digest
+                    new_layer["size"] = size
+                    new_layers.append(new_layer)
+                continue
+            new_layers.append(layer)
+            continue
+        new_layers.append(layer)
+
+    config_desc = manifest.get("config", {}) or {}
+    config_digest = str(config_desc.get("digest", ""))
+    config_blob = blobs_dir / config_digest.replace(":", "-")
+    if config_blob.is_file():
+        config_obj = json.loads(config_blob.read_text(encoding="utf-8"))
+    else:
+        config_obj = {}
+    if not isinstance(config_obj, dict):
+        config_obj = {}
+    rootfs = config_obj.get("rootfs")
+    if not isinstance(rootfs, dict):
+        rootfs = {}
+    rootfs["diff_ids"] = [str(layer.get("digest")) for layer in new_layers]
+    config_obj["rootfs"] = rootfs
+    config_payload = json.dumps(config_obj, sort_keys=True).encode("utf-8")
+    config_new_digest, config_new_size = _write_ollama_blob(blobs_dir, config_payload)
+    new_config = dict(config_desc)
+    new_config["digest"] = config_new_digest
+    new_config["size"] = config_new_size
+    new_config.setdefault("mediaType", "application/vnd.oci.image.config.v1+json")
+    manifest["config"] = new_config
+    manifest["layers"] = new_layers
+
+    if in_place:
+        out_manifest_path = manifest_path
+        output_tag = clean_tag
+    else:
+        out_manifest_path = ollama_tag_to_manifest_path(str(dst_tag).removeprefix("ollama:"), root)
+        output_tag = str(dst_tag).removeprefix("ollama:")
+    out_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_payload = json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8")
+    fd, tmp_manifest_name = tempfile.mkstemp(
+        prefix=".tenet-manifest-", dir=out_manifest_path.parent
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(manifest_payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_manifest_name, out_manifest_path)
+    except BaseException:
+        Path(tmp_manifest_name).unlink(missing_ok=True)
+        raise
+
+    return {
+        "patched": bool(applied_fixes),
+        "applied_fixes": applied_fixes,
+        "output_tag": output_tag,
+        "manifest_path": str(out_manifest_path),
+        "model_blob": str(final_model_blob),
+    }
+
+
 def inspect_gguf_target(
     target: str | Path,
     *,
     filename: str | None = None,
     revision: str | None = None,
     require_tools: bool = False,
+    ollama_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Inspect a local GGUF file or a Hugging Face repo and return a report."""
     import gguf
@@ -590,8 +1239,21 @@ def inspect_gguf_target(
     source_kind: str
     file_size_bytes: int | None = None
     temp_path: Path | None = None
+    ollama_info: dict[str, Any] | None = None
+    ollama_findings: list[dict[str, str]] = []
 
-    if path.is_file():
+    ollama_manifest = resolve_ollama_manifest(str(target), ollama_dir=ollama_dir)
+    if ollama_manifest is not None:
+        clean_tag, manifest_path, root = ollama_manifest
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        ollama_info, ollama_findings, model_blob = _audit_ollama_layers(manifest, root / "blobs")
+        ollama_info["tag"] = clean_tag
+        ollama_info["manifest_path"] = str(manifest_path)
+        reader = _read_gguf(model_blob, gguf)
+        resolved_file = str(manifest_path)
+        source_kind = "ollama_manifest"
+        file_size_bytes = model_blob.stat().st_size
+    elif path.is_file():
         reader = _read_gguf(path, gguf)
         resolved_file = str(path)
         source_kind = "local_gguf"
@@ -641,7 +1303,7 @@ def inspect_gguf_target(
     if temp_path is not None:
         temp_path.unlink(missing_ok=True)
 
-    findings = _collect_findings(roles, is_moe, has_mtp_head) + template_findings
+    findings = ollama_findings + _collect_findings(roles, is_moe, has_mtp_head) + template_findings
     if any(item["severity"] == "CRITICAL" for item in findings):
         verdict = "CRITICAL"
     elif any(item["severity"] == "WARN" for item in findings):
@@ -650,7 +1312,7 @@ def inspect_gguf_target(
         verdict = "PASS"
 
     overall_bpw = (float(total_bytes) * 8.0) / max(total_elements, 1)
-    return {
+    report = {
         "schema_version": SCHEMA_VERSION,
         "target": str(target),
         "resolved_file": resolved_file,
@@ -670,6 +1332,9 @@ def inspect_gguf_target(
         "verdict": verdict,
         "file_size_bytes": file_size_bytes,
     }
+    if ollama_info is not None:
+        report["ollama"] = ollama_info
+    return report
 
 
 def render_inspect_report(report: dict[str, Any], console: Any) -> None:
@@ -713,6 +1378,43 @@ def render_inspect_report(report: dict[str, Any], console: Any) -> None:
         )
     else:
         console.print("chat_template=absent")
+    try:
+        from rich.markup import escape as _rich_escape
+    except Exception:  # pragma: no cover - rich is a CLI dependency
+
+        def _rich_escape(value: str) -> str:
+            return value
+
+    ollama_info = report.get("ollama")
+    if isinstance(ollama_info, dict):
+        console.print(
+            "ollama="
+            f"tag={ollama_info.get('tag')} "
+            f"template_layer={bool(ollama_info.get('has_template_layer'))} "
+            f"params_layer={bool(ollama_info.get('has_params_layer'))} "
+            f"corrupted_template={bool(ollama_info.get('corrupted_template'))} "
+            f"poisoned_stops={len(ollama_info.get('poisoned_stops') or [])}"
+        )
+    repair_info = report.get("template_repair")
+    if isinstance(repair_info, dict):
+        console.print(
+            "template_repair="
+            f"patched={bool(repair_info.get('patched'))} "
+            f"fixes={','.join(repair_info.get('applied_fixes') or []) or 'none'} "
+            f"output={repair_info.get('output_path')} "
+            f"in_place_fast_path={bool(repair_info.get('in_place_fast_path'))}"
+        )
+    ollama_repair = report.get("ollama_repair")
+    if isinstance(ollama_repair, dict):
+        console.print(
+            _rich_escape(
+                "ollama_repair="
+                f"patched={bool(ollama_repair.get('patched'))} "
+                f"fixes={','.join(ollama_repair.get('applied_fixes') or []) or 'none'} "
+                f"output={ollama_repair.get('manifest_path')} "
+                f"model_blob={ollama_repair.get('model_blob')}"
+            )
+        )
     findings = report.get("findings") or []
     if not findings:
         console.print("No quantization health findings.")
@@ -725,12 +1427,36 @@ def run_inspect_cli(argv: Sequence[str]) -> int:
     """Execute ``tenet inspect`` and return 0, 1, or 78."""
     args = build_inspect_parser().parse_args(list(argv))
     try:
+        repair_info = None
+        ollama_repair_info = None
+        inspect_target: str | Path = args.target
+        if args.fix_ollama:
+            ollama_repair_info = patch_ollama_manifest(
+                args.target,
+                args.output,
+                in_place=bool(args.in_place),
+                fix_gguf_template=bool(args.fix_template),
+                ollama_dir=args.ollama_dir,
+            )
+            inspect_target = f"ollama:{ollama_repair_info['output_tag']}"
+        elif args.fix_template:
+            repair_info = patch_gguf_chat_template(
+                args.target,
+                args.output,
+                in_place=bool(args.in_place),
+            )
+            inspect_target = repair_info["output_path"]
         report = inspect_gguf_target(
-            args.target,
+            inspect_target,
             filename=args.file,
             revision=args.revision,
             require_tools=bool(args.require_tools),
+            ollama_dir=args.ollama_dir,
         )
+        if repair_info is not None:
+            report["template_repair"] = repair_info
+        if ollama_repair_info is not None:
+            report["ollama_repair"] = ollama_repair_info
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EX_CONFIG

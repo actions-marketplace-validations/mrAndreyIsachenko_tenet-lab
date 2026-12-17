@@ -1,6 +1,6 @@
-# Tenet Lab (`tenet-lab`) — Reproducible Local LLM Customization, MoE Compression & DevSecOps Auditing CLI
+# Tenet Lab (`tenet-lab`) — Zero-PyTorch GGUF X-Ray, Local LLM Weight Surgery & Sparse MoE Compaction CLI
 
-**Customize open-weight models locally and see what changed, with a reproducible report (`tenet_report.json`, `tenet.inspector.v1`) — plus quantization-safe `CKA-GGUF` / `MLX` / `FP8` export, zero-torch dataset linting (`tenet lint`), and air-gapped white-box vulnerability patching (`tenet audit`, `Apache-2.0`). Trim verbose `<think>` loops and sycophantic filler on Dense, Sparse MoE, and Looped MoE models (`3B`–`125B`) or export a `~4–35 MB` native `llama.cpp` `.gguf` LoRA in `~60s` while preserving task accuracy and safety boundaries.**
+**Zero-download GGUF header & `chat_template` X-ray with `<5 ms` in-place repair (`tenet inspect`), `llama.cpp` / `Ollama` VRAM & multi-slot flag planning (`tenet fit`, `tenet llama-args`), reproducible local weight surgery and `~4–35 MB` native `.gguf` LoRA export (`tenet_report.json`, `tenet.inspector.v1`), `~52%` Sparse MoE compaction plus `CKA-GGUF` / `MLX` / `FP8` export, and zero-torch dataset/code linting (`tenet lint`, `tenet audit`, `Apache-2.0`). Trim verbose `<think>` loops and sycophantic filler on Dense, Sparse MoE, and Looped MoE models (`3B`–`125B`) or export a `~4–35 MB` native `llama.cpp` `.gguf` LoRA in `~60s` while preserving task accuracy and safety boundaries.**
 
 [![PyPI](https://img.shields.io/pypi/v/tenet-lab.svg)](https://pypi.org/project/tenet-lab/)
 [![CI](https://github.com/mrAndreyIsachenko/tenet-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/mrAndreyIsachenko/tenet-lab/actions/workflows/ci.yml)
@@ -12,9 +12,10 @@
 
 <p align="center">
   <strong>Jump to:</strong>
+  <a href="#10-second-zero-gpu-preflight-uvx--no-pytorch-download"><strong>10-Second Zero-GPU GGUF X-Ray (<code>uvx</code>)</strong></a> ·
   <a href="#quickstart--one-recommended-path-pip-install-tenet-lab">Local LLM &amp; MoE CLI Quickstart</a> ·
-  <a href="#github-action-and-sarif-security-gate"><strong>GitHub Action &amp; SARIF 2.1.0 CI Gate (<code>tenet audit</code>)</strong></a> ·
-  <a href="#official-tenet-v4-releases--verified-devsecops-track-record-huggingfacecotenet-lab">Tenet v4 Checkpoints &amp; AppSec-Pro</a>
+  <a href="#official-tenet-v4-releases--verified-devsecops-track-record-huggingfacecotenet-lab">Tenet v4 Checkpoints &amp; AppSec-Pro</a> ·
+  <a href="#github-action-and-sarif-security-gate">GitHub Action &amp; SARIF 2.1.0 CI Gate (<code>tenet audit</code>)</a>
 </p>
 
 <p align="center">
@@ -25,10 +26,16 @@
 
 ```bash
 # 0 GB weights downloaded: MoE router/shared-expert/MTP bpw + chat_template tool-call & poisoning X-ray (<1s)
-uvx --from tenet-lab tenet inspect tenet-lab/Tenet-Gemma-4-14B-A4B-Compact-Terse-Unslop-v4-GGUF --require-tools
+uvx --from tenet-lab tenet inspect unsloth/Qwen3.6-35B-A3B-GGUF --require-tools
 
-# Size weights + 4 parallel coding-agent KV-cache slots for llama-server -np 4 / vLLM
-uvx --from tenet-lab tenet fit Qwen/Qwen3.6-35B-A3B --vram 24 --concurrency 4 --ctx-size 16384
+# Repair broken Qwen3.6 / Gemma-4 agentic chat_template in a local 20 GB .gguf header in <5 ms in-place (0 weight re-quantization)
+uvx --from tenet-lab tenet inspect ./Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --fix-template --in-place
+# Zero-copy fix for Ollama hf.co/... silent truncation (poisoned PARAMS stop & broken Go TEMPLATE, 0 GB copied)
+uvx --from tenet-lab tenet inspect hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M --fix-ollama --in-place
+
+# Size weights + emit safe OpenCode / Claude Code llama-server flags (--kv-unified, Metal f16 KV, safe MTP, CPU PLE)
+uvx --from tenet-lab tenet fit Qwen/Qwen4-35B-A3B --vram 24 --concurrency 4 --ctx-size 16384
+uvx --from tenet-lab tenet llama-args qwen4-16b --vram 16 --agent opencode --concurrency 4 --mtp safe
 
 # <1s zero-torch Python/SQL/MCP CWE sink scan
 uvx --from tenet-lab tenet audit ./src --scan-only --json
@@ -103,7 +110,7 @@ jobs:
 
       - name: Run Tenet Audit & emit SARIF 2.1.0
         id: audit
-        uses: mrAndreyIsachenko/tenet-lab@v0.3.13
+        uses: mrAndreyIsachenko/tenet-lab@v0.3.15
         with:
           path: "."
           scan-only: "true"          # Free <1s zero-torch AST sink triage
