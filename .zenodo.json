@@ -2,7 +2,7 @@
   "title": "Tenet Lab: Structure-Preserving Subspace Surgery (Lancet & Strata), Streaming MoE Compaction, Low-Bit Quantization Survival, and Air-Gapped Vulnerability Remediation",
   "upload_type": "software",
   "license": "Apache-2.0",
-  "version": "0.3.16",
+  "version": "0.3.17",
   "publication_date": "2026-12-09",
   "creators": [
     {
@@ -34,6 +34,21 @@
       "identifier": "https://huggingface.co/tenet-lab",
       "relation": "isCompiledBy",
       "scheme": "url"
+    },
+    {
+      "identifier": "https://github.com/tenet-lab/SecGym-Eval",
+      "relation": "isCompiledBy",
+      "scheme": "url"
+    },
+    {
+      "identifier": "10.5281/zenodo.24845085",
+      "relation": "isSupplementTo",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "10.5281/zenodo.24945467",
+      "relation": "isSupplementTo",
+      "scheme": "doi"
     }
   ],
   "description": "Reference implementation, pre-registered experimental manifests (H1-H26), streaming REAP MoE compaction, CKA-GGUF / Strata-MLX mixed-precision recipes, and Tenet Audit / SecGym air-gapped vulnerability verification suites."

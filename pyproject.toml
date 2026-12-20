@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tenet-lab"
-version = "0.3.16"
+version = "0.3.17"
 description = "Customize & compress open-weight LLMs locally with reproducible reports (tenet), dataset linting (tenet lint), and offline white-box security patching (tenet audit)."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -130,6 +130,7 @@ PyPI = "https://pypi.org/project/tenet-lab/"
 [project.scripts]
 sml = "sml.cli:main"
 tenet = "sml.tenet_cli:main"
+tenet-lab = "sml.tenet_cli:main"
 
 [dependency-groups]
 dev = [
