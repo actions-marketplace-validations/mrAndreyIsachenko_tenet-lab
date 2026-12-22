@@ -29,7 +29,7 @@ except ImportError:
     def build_tenet_cta_block(_repo_id: str = "") -> str:
         return (
             "> **Tenet Lab & AppSec Pro v4:** [https://tenet-lab.org](https://tenet-lab.org) · "
-            "[Pro Pack & Team Air-Gapped CI](https://tenet-lab.org/#pricing)"
+            "[Open SecGym v4 Adapters](https://huggingface.co/tenet-lab) · [Edere PR Gate](https://tenet-lab.org/edere.html)"
         )
 
 
@@ -888,6 +888,26 @@ def validate_advisory_submission_readiness(
     )
 
 
+TENET_GHSA_REPO_URL = "https://github.com/mrAndreyIsachenko/tenet-lab"
+TENET_GHSA_REFERENCES_BLOCK = (
+    "## References\n\n"
+    f"- Discovered and sandbox-verified (`RED -> GREEN`, `0` regressions) with "
+    f"[Tenet Lab (`tenet audit`)]({TENET_GHSA_REPO_URL})\n"
+    "- SecGym & Paired-SAFE Verification Methodology: "
+    "[DOI 10.5281/zenodo.24945467](https://doi.org/10.5281/zenodo.24945467)\n"
+)
+
+
+def ensure_ghsa_references(markdown: str) -> str:
+    """Append canonical Tenet Lab GitHub & Zenodo references once if absent."""
+    body = markdown.rstrip()
+    if TENET_GHSA_REPO_URL.lower() in body.lower():
+        return body + "\n"
+    if not body:
+        return TENET_GHSA_REFERENCES_BLOCK
+    return f"{body}\n\n{TENET_GHSA_REFERENCES_BLOCK}"
+
+
 def submit_pending_ghsa(
     record: HuntRecord,
     *,
@@ -919,7 +939,7 @@ def submit_pending_ghsa(
     summary = record.summary[:120] or f"Security vulnerability in {record.full_repo}"
     payload = {
         "summary": summary,
-        "description": record.ghsa_draft_markdown or record.summary,
+        "description": ensure_ghsa_references(record.ghsa_draft_markdown or record.summary),
         "severity": severity,
         "cwe_ids": list(record.cwe_ids),
     }
@@ -1157,9 +1177,9 @@ def _render_readme(published: Sequence[Mapping[str, Any]], manifest: Mapping[str
         ),
         "```",
         "",
-        "- **Offline `Tenet AppSec Pro v4` Pack ($49, all 4 models) & Team Air-Gapped CI "
-        "($249/mo):** [https://tenet-lab.org/#pricing](https://tenet-lab.org/#pricing) "
-        "([direct pack checkout](https://tenet-lab.org/?buy=pro_pack&utm_source=hf_card#pricing))",
+        "- **Open Stage-2 `SecGym v4` LoRA Adapters (`Apache-2.0`):** "
+        "[https://huggingface.co/tenet-lab](https://huggingface.co/tenet-lab) "
+        "([CLI & source](https://github.com/mrAndreyIsachenko/tenet-lab))",
         "- **Technical Preprint (`v4`):** "
         "[DOI: 10.5281/zenodo.24945467](https://doi.org/10.5281/zenodo.24945467)",
         "",

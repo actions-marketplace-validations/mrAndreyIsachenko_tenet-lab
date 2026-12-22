@@ -12,6 +12,7 @@ from sml.appsec.flywheel import (
     HuntRecord,
     PatchTarget,
     discover_verified_hunts,
+    ensure_ghsa_references,
     probe_public_disclosure,
     submit_pending_ghsa,
     sync_flywheel_datasets,
@@ -20,7 +21,7 @@ from sml.appsec.flywheel import (
 from sml.appsec.ts_scanner import scan_typescript_sinks
 from sml.audit_cli import run_audit_cli
 
-_PRICING_URL = "https://tenet-lab.org/#pricing"
+_OPEN_ADAPTERS_URL = "https://huggingface.co/tenet-lab"
 
 
 def _write(path: Path, text: str) -> Path:
@@ -208,9 +209,11 @@ def test_base_eval_strips_forbidden_training_targets(tmp_path: Path) -> None:
 def test_submit_pending_ghsa_enforces_human_approval(tmp_path: Path) -> None:
     record = _record(tmp_path, "submit-target", None, "d.py", "OLD", "NEW")
     calls: list[str] = []
+    sent_payloads: list[dict] = []
 
     def fake_post(url: str, payload: dict, headers: dict) -> dict:
         calls.append(url)
+        sent_payloads.append(payload)
         return {"ghsa_id": "GHSA-new-0000-9999", "html_url": "https://x", "state": "draft"}
 
     receipt_path = record.advisory_dir / "submitted_ghsa_receipt.json"
@@ -224,6 +227,10 @@ def test_submit_pending_ghsa_enforces_human_approval(tmp_path: Path) -> None:
         record, token="t", approve_fn=lambda _: True, http_post_fn=fake_post
     )
     assert result is not None and len(calls) == 1 and receipt_path.exists()
+    desc = sent_payloads[0]["description"]
+    assert "https://github.com/mrAndreyIsachenko/tenet-lab" in desc
+    assert "10.5281/zenodo.24945467" in desc
+    assert ensure_ghsa_references(desc) == desc
     saved_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert saved_receipt["ghsa_id"] == "GHSA-new-0000-9999"
     assert saved_receipt["state"] == "triage"
@@ -274,11 +281,11 @@ def _vuln_module(tmp_path: Path) -> Path:
 def test_audit_cli_scan_only_prints_pro_tip_not_in_json(tmp_path: Path, capsys) -> None:
     vuln_py = _vuln_module(tmp_path)
     assert run_audit_cli([str(vuln_py), "--scan-only"]) == 0
-    assert _PRICING_URL in capsys.readouterr().out
+    assert _OPEN_ADAPTERS_URL in capsys.readouterr().out
 
     assert run_audit_cli([str(vuln_py), "--scan-only", "--json"]) == 0
     machine = capsys.readouterr().out
-    assert _PRICING_URL not in machine
+    assert _OPEN_ADAPTERS_URL not in machine
     parsed = json.loads(machine)
     assert parsed["sink_count"] > 0
     assert machine.strip() == json.dumps(parsed, indent=2, sort_keys=True)
